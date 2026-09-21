@@ -117,6 +117,17 @@ def _span_scope(callback_name: str, params: StandardCallbackDynamicParams) -> Ot
     return params.get("langfuse_span_scope") or "full"
 
 
+def _arize_sampling_rates(callback_name: str, params: StandardCallbackDynamicParams) -> tuple[float, float]:
+    if callback_name != "arize":
+        return (1.0, 1.0)
+    configured: Final = params.get("arize_sampling_rate")
+    error_configured: Final = params.get("arize_error_sampling_rate")
+    return (
+        1.0 if configured is None else float(configured),
+        1.0 if error_configured is None else float(error_configured),
+    )
+
+
 def destination_capable_backends() -> frozenset[str]:
     """Backends a key or team can point at its own account."""
     from litellm.integrations.otel.presets import DYNAMIC_HEADERS_BY_CALLBACK
@@ -149,6 +160,7 @@ def destination_for(
     if resolved is None:
         return None
     endpoint, protocol = resolved
+    sampling_rate, error_sampling_rate = _arize_sampling_rates(callback_name, params)
     return OtelDestination(
         endpoint=endpoint,
         headers=MappingProxyType(dict(headers)),  # mutable-ok: MappingProxyType needs a concrete mapping to wrap
@@ -156,4 +168,6 @@ def destination_for(
         callback_name=callback_name,
         protocol=protocol,
         span_scope=_span_scope(callback_name, params),
+        sampling_rate=sampling_rate,
+        error_sampling_rate=error_sampling_rate,
     )

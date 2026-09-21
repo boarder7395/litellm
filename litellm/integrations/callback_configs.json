@@ -16,6 +16,18 @@
         "ui_name": "Space ID",
         "description": "Arize Space ID to identify your workspace",
         "required": true
+      },
+      "arize_sampling_rate": {
+        "type": "number",
+        "ui_name": "Sampling Rate",
+        "description": "Fraction of successful traces to export, from 0 to 1",
+        "required": false
+      },
+      "arize_error_sampling_rate": {
+        "type": "number",
+        "ui_name": "Error Sampling Rate",
+        "description": "Fraction of traces containing an error to export, from 0 to 1",
+        "required": false
       }
     },
     "description": "Arize Logging Integration"

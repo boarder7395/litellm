@@ -1,10 +1,12 @@
 """Key/team OTLP destinations override the operator's exporters for that backend."""
 
 import contextvars
+import json
 import time
 from base64 import b64encode
 from collections.abc import Mapping
 from functools import reduce
+from pathlib import Path
 from types import MappingProxyType
 
 import pytest
@@ -12,7 +14,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import Status, StatusCode
+from opentelemetry.trace import NonRecordingSpan, SpanKind, Status, StatusCode, set_span_in_context
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
@@ -39,6 +41,7 @@ from litellm.integrations.otel.plumbing.context import (
 from litellm.integrations.otel.plumbing.providers import (
     TenantFanOutSpanProcessor,
     _OverriddenBackendFilter,
+    _sample_trace_id,
     _sink_key,
     build_tracer_provider,
     deliverable_destinations,
@@ -146,6 +149,106 @@ class TestOverrideSuppression:
         in_fresh_context(run)
 
         assert [s.name for s in arize_exporter.get_finished_spans()] == ["chat gpt-4"]
+
+
+class TestTenantTraceSampling:
+    def test_arize_dashboard_config_exposes_both_sampling_rates(self):
+        path = Path(litellm.__file__).parent / "integrations" / "callback_configs.json"
+        callbacks = json.loads(path.read_text())
+        arize = next(callback for callback in callbacks if callback["id"] == "arize")
+
+        assert arize["dynamic_params"]["arize_sampling_rate"]["type"] == "number"
+        assert arize["dynamic_params"]["arize_error_sampling_rate"]["type"] == "number"
+
+    @staticmethod
+    def _run(destination: OtelDestination, *, failed: bool) -> tuple[str, ...]:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(
+            TenantFanOutSpanProcessor(processor_factory=lambda _d: SimpleSpanProcessor(exporter))
+        )
+
+        def run():
+            set_request_destinations((destination,))
+            tracer = get_tracer(provider, "litellm")
+            with tracer.start_as_current_span("POST /v1/chat/completions", kind=SpanKind.SERVER):
+                with tracer.start_as_current_span("auth /v1/chat/completions"):
+                    pass
+                with tracer.start_as_current_span("chat gpt-4") as model_call:
+                    if failed:
+                        model_call.set_status(Status(StatusCode.ERROR, "provider failed"))
+                assert exporter.get_finished_spans() == (), "an outcome-dependent trace stays whole"
+
+        in_fresh_context(run)
+        return tuple(span.name for span in exporter.get_finished_spans())
+
+    def test_error_sampling_keeps_the_entire_failed_trace(self):
+        destination = OtelDestination(
+            endpoint="https://otlp.arize.com/v1",
+            callback_name="arize",
+            sampling_rate=0.0,
+            error_sampling_rate=1.0,
+        )
+
+        assert set(self._run(destination, failed=True)) == {
+            "POST /v1/chat/completions",
+            "auth /v1/chat/completions",
+            "chat gpt-4",
+        }
+        assert self._run(destination, failed=False) == ()
+
+    def test_error_sampling_can_drop_a_failure_that_regular_sampling_would_keep(self):
+        destination = OtelDestination(
+            endpoint="https://otlp.arize.com/v1",
+            callback_name="arize",
+            sampling_rate=1.0,
+            error_sampling_rate=0.0,
+        )
+
+        assert self._run(destination, failed=True) == ()
+        assert set(self._run(destination, failed=False)) == {
+            "POST /v1/chat/completions",
+            "auth /v1/chat/completions",
+            "chat gpt-4",
+        }
+
+    def test_fractional_sampling_is_deterministic_on_the_trace_id(self):
+        halfway = 1 << 63
+
+        assert _sample_trace_id(halfway - 1, 0.5)
+        assert not _sample_trace_id(halfway, 0.5)
+        assert not _sample_trace_id(1, 0.0)
+        assert _sample_trace_id((1 << 128) - 1, 1.0)
+
+    def test_the_root_decision_applies_to_a_child_that_finishes_after_it(self):
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(
+            TenantFanOutSpanProcessor(processor_factory=lambda _d: SimpleSpanProcessor(exporter))
+        )
+        destination = OtelDestination(
+            endpoint="https://otlp.arize.com/v1",
+            callback_name="arize",
+            sampling_rate=0.0,
+            error_sampling_rate=1.0,
+        )
+
+        def run():
+            set_request_destinations((destination,))
+            tracer = get_tracer(provider, "litellm")
+            with tracer.start_as_current_span("POST /v1/chat/completions", kind=SpanKind.SERVER) as root:
+                root.set_status(Status(StatusCode.ERROR, "request failed"))
+                root_context = root.get_span_context()
+            parent = set_span_in_context(NonRecordingSpan(root_context))
+            with tracer.start_as_current_span("late model span", context=parent):
+                pass
+
+        in_fresh_context(run)
+
+        assert {span.name for span in exporter.get_finished_spans()} == {
+            "POST /v1/chat/completions",
+            "late model span",
+        }
 
 
 class TestRoutingMode:
@@ -2184,6 +2287,32 @@ class TestOperatorShorthandSurvivesDegradation:
 
 
 class TestBackendEndpointParity:
+    def test_arize_carries_team_sampling_rates_to_the_destination(self, monkeypatch):
+        monkeypatch.delenv("ARIZE_ENDPOINT", raising=False)
+        monkeypatch.delenv("ARIZE_HTTP_ENDPOINT", raising=False)
+
+        destination = destination_for(
+            "arize",
+            {
+                "arize_space_id": "s",
+                "arize_api_key": "k",
+                "arize_sampling_rate": 0.05,
+                "arize_error_sampling_rate": 0.75,
+            },
+        )
+
+        assert destination.sampling_rate == 0.05
+        assert destination.error_sampling_rate == 0.75
+
+    def test_arize_sampling_defaults_keep_every_trace(self, monkeypatch):
+        monkeypatch.delenv("ARIZE_ENDPOINT", raising=False)
+        monkeypatch.delenv("ARIZE_HTTP_ENDPOINT", raising=False)
+
+        destination = destination_for("arize", {"arize_space_id": "s", "arize_api_key": "k"})
+
+        assert destination.sampling_rate == 1.0
+        assert destination.error_sampling_rate == 1.0
+
     def test_arize_follows_its_own_http_endpoint_instead_of_the_grpc_default(self, monkeypatch):
         monkeypatch.delenv("ARIZE_ENDPOINT", raising=False)
         monkeypatch.setenv("ARIZE_HTTP_ENDPOINT", "https://otlp.arize.com/v1/traces")

@@ -5,6 +5,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -35,7 +36,7 @@ from opentelemetry.sdk.trace.export import (
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
-from opentelemetry.trace import Span, SpanContext, SpanKind, Status, Tracer
+from opentelemetry.trace import Span, SpanContext, SpanKind, Status, StatusCode, Tracer
 from opentelemetry.util.re import parse_env_headers
 from opentelemetry.util.types import Attributes, AttributeValue
 
@@ -246,12 +247,34 @@ _MAX_PENDING_DRAINS: Final = 64
 #: proxy open.
 _SHUTDOWN_DRAIN_SECONDS: Final = 5.0
 
+_TRACE_ID_MASK: Final = (1 << 64) - 1
+_TRACE_ID_RANGE: Final = 1 << 64
+_MAX_PENDING_SAMPLED_TRACES: Final = 10_000
+_MAX_SPANS_PER_PENDING_TRACE: Final = 2_048
+
 #: An exporter's account: its normalized endpoint and the credentials it presents.
 _SinkKey = tuple[str, tuple[tuple[str, str], ...]]
 
 #: Header names that spell one credential two ways. Arize's operator exporter sends
 #: ``space_id`` where a tenant destination sends ``arize-space-id``.
 _CREDENTIAL_ALIASES: Final = MappingProxyType({"arize_space_id": "space_id"})
+
+_DestinationCacheKey = tuple[str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], str | None]
+_SamplingKey = tuple[int, _DestinationCacheKey, str, float, float]
+
+
+@dataclass(frozen=True)
+class _PendingSampledTrace:
+    spans: tuple[ReadableSpan, ...]
+    failed: bool
+
+
+def _sample_trace_id(trace_id: int, rate: float) -> bool:
+    if rate <= 0.0:
+        return False
+    if rate >= 1.0:
+        return True
+    return trace_id & _TRACE_ID_MASK < int(rate * _TRACE_ID_RANGE)
 
 
 class _DrainPool:
@@ -555,6 +578,8 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         self._processors: OrderedDict[object, SpanProcessor] = OrderedDict()  # mutable-ok: bounded LRU
         self._retired: OrderedDict[int, SpanProcessor] = OrderedDict()  # mutable-ok: drains as exports finish
         self._exporting: dict[int, int] = {}  # mutable-ok: per-processor in-flight export count
+        self._pending_samples: OrderedDict[_SamplingKey, _PendingSampledTrace] = OrderedDict()  # mutable-ok: bounded
+        self._resolved_samples: OrderedDict[_SamplingKey, bool] = OrderedDict()  # mutable-ok: bounded
         self._drain: Final = drain_pool if drain_pool is not None else _DrainPool(capacity=pending_drains)
 
     def on_start(self, span: SDKSpan, parent_context: Context | None = None) -> None:
@@ -563,19 +588,85 @@ class TenantFanOutSpanProcessor(SpanProcessor):
     def on_end(self, span: ReadableSpan) -> None:
         suppressed: Final = suppressed_backends()
         for destination in request_destinations():
-            if self._operator_already_writes(span, destination, suppressed) or not _in_scope(
+            should_forward: Final = not self._operator_already_writes(span, destination, suppressed) and _in_scope(
                 span, destination.span_scope
+            )
+            forwarded: Final = (
+                (_scoped(_for_destination(span, destination), destination.span_scope),) if should_forward else ()
+            )
+            regular_selected: Final = _sample_trace_id(span.context.trace_id, destination.sampling_rate)
+            error_selected: Final = _sample_trace_id(span.context.trace_id, destination.error_sampling_rate)
+            if regular_selected == error_selected:
+                if regular_selected:
+                    self._forward(destination, forwarded)
+                continue
+            decision, ready = self._sampled_trace_update(destination, span, forwarded)
+            if decision:
+                self._forward(destination, ready)
+
+    def _forward(self, destination: "OtelDestination", spans: tuple[ReadableSpan, ...]) -> None:
+        if not spans:
+            return
+        processor: Final = self._acquire(destination)
+        if processor is None:
+            return
+        try:
+            for forwarded in spans:
+                try:
+                    processor.on_end(forwarded)
+                except Exception as exc:  # noqa: BLE001  # one broken span must not cost the rest of its trace
+                    verbose_logger.debug("OTel V2 fan-out: forwarding to %s failed: %s", destination.endpoint, exc)
+        finally:
+            self._release(processor)
+
+    def _sampled_trace_update(
+        self,
+        destination: "OtelDestination",
+        span: ReadableSpan,
+        forwarded: tuple[ReadableSpan, ...],
+    ) -> tuple[bool | None, tuple[ReadableSpan, ...]]:
+        trace_id: Final = span.context.trace_id
+        key: Final[_SamplingKey] = (
+            trace_id,
+            destination.cache_key(),
+            destination.span_scope,
+            destination.sampling_rate,
+            destination.error_sampling_rate,
+        )
+        attributes: Final = span.attributes or _NO_ATTRIBUTES
+        failed: Final = span.status.status_code == StatusCode.ERROR or Error.TYPE in attributes
+        complete: Final = span.kind == SpanKind.SERVER
+        with self._lock:
+            if self._closed:
+                return (False, ())
+            if (resolved := self._resolved_samples.get(key)) is not None:
+                self._resolved_samples.move_to_end(key)
+                return (resolved, forwarded)
+
+            previous: Final = self._pending_samples.pop(key, None)
+            pending: Final = _PendingSampledTrace(
+                spans=(*(previous.spans if previous is not None else ()), *forwarded),
+                failed=failed or (previous.failed if previous is not None else False),
+            )
+            if complete:
+                rate: Final = destination.error_sampling_rate if pending.failed else destination.sampling_rate
+                decision: Final = _sample_trace_id(trace_id, rate)
+                self._resolved_samples[key] = decision
+                self._resolved_samples.move_to_end(key)
+                while len(self._resolved_samples) > _MAX_PENDING_SAMPLED_TRACES:
+                    self._resolved_samples.popitem(last=False)
+                return (decision, pending.spans)
+            if (
+                len(pending.spans) >= _MAX_SPANS_PER_PENDING_TRACE
+                or len(self._pending_samples) >= _MAX_PENDING_SAMPLED_TRACES
             ):
-                continue
-            processor = self._acquire(destination)  # rebind-ok: loop variable; pyright forbids Final in a loop
-            if processor is None:
-                continue
-            try:
-                processor.on_end(_scoped(_for_destination(span, destination), destination.span_scope))
-            except Exception as exc:  # noqa: BLE001  # one destination's failure must not cost the others their span
-                verbose_logger.debug("OTel V2 fan-out: forwarding to %s failed: %s", destination.endpoint, exc)
-            finally:
-                self._release(processor)
+                self._resolved_samples[key] = True
+                self._resolved_samples.move_to_end(key)
+                while len(self._resolved_samples) > _MAX_PENDING_SAMPLED_TRACES:
+                    self._resolved_samples.popitem(last=False)
+                return (True, pending.spans)
+            self._pending_samples[key] = pending
+            return (None, ())
 
     def _operator_already_writes(
         self, span: ReadableSpan, destination: "OtelDestination", suppressed: frozenset[str]
@@ -615,6 +706,8 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         deadline: Final = time.monotonic() + self._drain_seconds
         with self._lock:
             self._closed = True
+            self._pending_samples.clear()
+            self._resolved_samples.clear()
             self._lock.wait_for(lambda: not self._exporting, timeout=self._drain_seconds)
             live: Final = tuple((id(p), p) for p in (*self._processors.values(), *self._retired.values()))
             closing: Final = tuple(p for ident, p in live if ident not in self._exporting)

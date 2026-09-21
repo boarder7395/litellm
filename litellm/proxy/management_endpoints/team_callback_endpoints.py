@@ -31,6 +31,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.callback_config_validation import (
     callback_config_error,
+    conflicting_arize_sampling_error,
     conflicting_span_scope_error,
     cross_entry_family_error,
 )
@@ -355,6 +356,9 @@ async def add_team_callbacks(
         scope_error: Final = conflicting_span_scope_error(data.callback_vars, stored_entry_vars)
         if scope_error is not None:
             raise _callback_config_error(scope_error)
+        sampling_error: Final = conflicting_arize_sampling_error(data.callback_vars, stored_entry_vars)
+        if sampling_error is not None:
+            raise _callback_config_error(sampling_error)
         # One entry has to own a credential family end to end. The entries are
         # flattened into one dict before a request reads them, so an entry
         # naming only a destination would pair with a key written on another

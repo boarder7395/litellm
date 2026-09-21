@@ -6,6 +6,7 @@ per-integration checks here.
 """
 
 from collections.abc import Mapping, Sequence
+from math import isfinite
 from types import MappingProxyType
 from typing import Final
 
@@ -13,6 +14,8 @@ _NEWRELIC_CALLBACK: Final = "newrelic"
 _NEWRELIC_VAR_PREFIX: Final = "newrelic_"
 _LANGFUSE_OTEL_CALLBACK: Final = "langfuse_otel"
 _LANGFUSE_SPAN_SCOPE_VAR: Final = "langfuse_span_scope"
+_ARIZE_CALLBACK: Final = "arize"
+_ARIZE_SAMPLING_VARS: Final = ("arize_sampling_rate", "arize_error_sampling_rate")
 
 
 def callback_config_error(callback_name: str | None, callback_vars: Mapping[str, str] | None) -> str | None:
@@ -23,6 +26,9 @@ def callback_config_error(callback_name: str | None, callback_vars: Mapping[str,
     )
     if langfuse_error is not None:
         return langfuse_error
+    arize_error: Final = _arize_sampling_error(callback_name, callback_vars)
+    if arize_error is not None:
+        return arize_error
     if callback_name != _NEWRELIC_CALLBACK:
         return None
     return _newrelic_config_error(callback_vars)
@@ -67,6 +73,23 @@ def _langfuse_span_scope_error(callback_name: str | None, callback_vars: Mapping
     return None
 
 
+def _arize_sampling_error(callback_name: str | None, callback_vars: Mapping[str, str]) -> str | None:
+    configured: Final = tuple(var for var in _ARIZE_SAMPLING_VARS if var in callback_vars)
+    if not configured:
+        return None
+    if callback_name != _ARIZE_CALLBACK:
+        return f"{configured[0]} applies to the {_ARIZE_CALLBACK} callback only, not {callback_name!r}"
+    for var in configured:
+        raw: Final = callback_vars[var]
+        try:
+            rate: Final = float(raw)
+        except (TypeError, ValueError):
+            return f"{var} must be a number between 0 and 1, got {raw!r}."
+        if not isfinite(rate) or not 0.0 <= rate <= 1.0:
+            return f"{var} must be between 0 and 1, got {raw!r}."
+    return None
+
+
 # Which credential family a dynamic variable belongs to. The families are the
 # integrations that share one account: every langfuse_* variable configures the
 # same Langfuse project whether it rides the classic callback or the OTel one,
@@ -86,7 +109,7 @@ _VAR_FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
-_FAMILY_OPTION_VARS: Final[frozenset[str]] = frozenset({_LANGFUSE_SPAN_SCOPE_VAR})
+_FAMILY_OPTION_VARS: Final[frozenset[str]] = frozenset({_LANGFUSE_SPAN_SCOPE_VAR, *_ARIZE_SAMPLING_VARS})
 
 
 def _family_of(var: str) -> str | None:
@@ -175,6 +198,32 @@ def conflicting_span_scope_error(
     )
 
 
+def conflicting_arize_sampling_error(
+    callback_vars: Mapping[str, str] | None,
+    stored_vars_by_entry: Sequence[Mapping[str, str]],
+) -> str | None:
+    if callback_vars is None:
+        return None
+    return next(
+        (
+            f"{var} is already set to {stored!r} by another callback entry. "
+            f"Every entry shares one rate: remove that entry or send the same value."
+            for var in _ARIZE_SAMPLING_VARS
+            if (incoming := callback_vars.get(var)) is not None
+            for entry in stored_vars_by_entry
+            if (stored := entry.get(var)) is not None and _sampling_rates_differ(stored, incoming)
+        ),
+        None,
+    )
+
+
+def _sampling_rates_differ(left: str, right: str) -> bool:
+    try:
+        return float(left) != float(right)
+    except ValueError:
+        return left != right
+
+
 def logging_metadata_config_error(metadata: Mapping[str, object] | None) -> str | None:
     """Validate every ``logging`` entry of a team/key metadata payload."""
     if not metadata:
@@ -189,6 +238,7 @@ def logging_metadata_config_error(metadata: Mapping[str, object] | None) -> str 
             for error in (
                 *(_logging_entry_error(entry) for entry in entries),
                 *(conflicting_span_scope_error(entry_vars[i], entry_vars[:i]) for i in range(len(entry_vars))),
+                *(conflicting_arize_sampling_error(entry_vars[i], entry_vars[:i]) for i in range(len(entry_vars))),
             )
             if error is not None
         ),
